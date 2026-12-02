@@ -251,9 +251,10 @@ these facts for that host.
 
 The filter is what bounds a broken helper:
 
-- seccomp denies `ptrace`, `process_vm_readv`, `process_vm_writev`,
-  `pidfd_getfd`, `kcmp`, `@privileged` and `@resources`; the VM proves each
-  under the shipped unit, with a no-filter control.
+- seccomp stops `ptrace`, `process_vm_readv`, `process_vm_writev`,
+  `pidfd_getfd`, `kcmp`, `@privileged` and `@resources`. Under the shipped
+  filter each is killed with `SIGSYS`; the VM proves each, with a no-filter
+  control.
 - the process is a throwaway non-root user with exactly `CAP_SYS_PTRACE`
   (effective and bounding) and `NoNewPrivileges`.
 - it can still read every process's memory map and follow `/proc/<pid>/root`
@@ -395,10 +396,14 @@ nix shell --impure --expr 'let pkgs = import ./nix/nixpkgs.nix {}; in [ pkgs.nod
   gets `EACCES`; the serving uid is not 0; `CapEff`/`CapBnd` are exactly
   `CAP_SYS_PTRACE`; `NoNewPrivs` is 1; seccomp is filtering.
 - Derives a probe unit from the installed service file (only `ExecStart`
-  replaced) and asserts every named filtered call returns `EPERM`
-  (`ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd`, `kcmp`,
-  `@privileged`, `@resources`). The same probe under the same unit minus its
-  `SystemCallFilter` lines must reach each call — a probe that cannot fail
+  replaced). First, a probe that makes no forbidden call runs to completion
+  under the shipped filter. Then every named filtered call must be stopped —
+  the filter kills the process with `SIGSYS` (`ptrace`, `process_vm_readv`,
+  `process_vm_writev`, `pidfd_getfd`, `kcmp`, `@privileged`, `@resources`);
+  an exit 0 (`EPERM`) is accepted only as the shape a filter configured to
+  return an error instead of killing would produce. Finally, the same probe
+  under the same unit minus its `SystemCallFilter` lines must reach each call:
+  succeed, or `EFAULT` for the two memory calls. A probe that cannot fail
   proves nothing.
 - Stops the socket and checks the path is gone (`RemoveOnStop`).
 - Imports the module with `enable = false` on a second node: no socket, no

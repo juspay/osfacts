@@ -18,8 +18,9 @@ mod darwin;
 /// Each verb below is then ONE line with no `#[cfg]` of its own — the same
 /// five-branch dispatch written once instead of once per verb, which is what a
 /// per-verb doc comment reading "same law as the one above" was standing in
-/// for. A fourth verb inherits the dispatch for free, and — through [`take`]
-/// and `Document::normalize` — the row-ordering step with it.
+/// for. A fourth verb inherits the dispatch for free, and — through
+/// `Document::normalize`, which every writer runs — the row-ordering step
+/// with it.
 #[cfg(target_os = "linux")]
 use osfacts::linux as platform;
 #[cfg(target_os = "macos")]

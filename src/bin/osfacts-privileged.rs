@@ -81,10 +81,8 @@ fn linux_main() -> ExitCode {
 
 /// fd 3, and only when systemd really passed it to THIS process.
 ///
-/// `LISTEN_PID` is the guard against inheriting an unrelated fd 3 from an
-/// ancestor: systemd sets it to the pid of the service it starts, and a
-/// mismatch means this is not that service. The socket check keeps a
-/// misconfigured unit from turning a pipe or a file into an accept loop.
+/// The decision itself is [`activation_error`]'s; this function reads the
+/// environment, the descriptor target, and then hands fd 3 over.
 #[cfg(target_os = "linux")]
 fn passed_listener() -> Result<std::os::unix::net::UnixListener, String> {
     use std::os::fd::FromRawFd;

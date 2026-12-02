@@ -176,19 +176,34 @@ fn client_bytes_change_nothing_in_the_answer() {
     let dir = tempdir().expect("temp dir");
     let child = Listener::spawn_in(dir.path(), "127.0.0.1");
 
-    let mut stream = UnixStream::connect(&helper.path).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("read timeout");
-    // The helper never reads, so a write that loses the race to its close is
-    // reported as `EPIPE`; either way, no byte reaches the answer.
-    match stream.write_all(b"an answer is not a request\n") {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
-        Err(err) => panic!("write to the helper failed: {err}"),
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        let mut stream = UnixStream::connect(&helper.path).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("read timeout");
+        // The helper never reads, so a write that loses the race to its close
+        // is reported as `EPIPE`. That attempt proves nothing about caller
+        // bytes, so retry the whole exchange until one lands.
+        match stream.write_all(b"an answer is not a request\n") {
+            Ok(()) => {
+                let body = read_to_marker(&mut stream);
+                assert_child_document(&body, child.pid, child.port, dir.path());
+                break;
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::BrokenPipe
+                    || err.kind() == std::io::ErrorKind::ConnectionReset =>
+            {
+                assert!(
+                    attempts < 10,
+                    "no write landed before the helper closed (last: {err})"
+                );
+            }
+            Err(err) => panic!("write to the helper failed: {err}"),
+        }
     }
-    let body = read_to_marker(&mut stream);
-    assert_child_document(&body, child.pid, child.port, dir.path());
 }
 
 #[test]

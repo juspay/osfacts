@@ -124,9 +124,9 @@ pkgs.testers.runNixOSTest {
         assert match is not None, (pattern, text)
         return match.group(1)
 
-    def probe_service(mode, keep_filter):
+    def run_probe(mode, keep_filter):
         """Run the probe under the shipped unit, or the same unit without its
-        filter lines. Returns the probe's exit status: 0 = EPERM (denied)."""
+        filter lines. Returns (ExecMainCode, ExecMainStatus)."""
         name = "osfacts-probe-" + mode.replace("_", "-") + (
             "-filtered" if keep_filter else "-control"
         )
@@ -166,14 +166,26 @@ pkgs.testers.runNixOSTest {
                 f"systemctl show -p ExecMainStatus --value {name}.service"
             ).strip()
         )
-        if code == 1:
-            # The probe exited: 0 = EPERM (filtered), 1 = the call was reached.
-            return main_status
+        return code, main_status
+
+    def probe_exit(mode, keep_filter):
+        """The probe ran to completion; return its own exit status."""
+        code, main_status = run_probe(mode, keep_filter)
+        assert code == 1, (mode, keep_filter, code, main_status)
+        return main_status
+
+    def filtered_outcome(mode):
+        """How the shipped filter stopped the tested call.
+
+        The shipped filter kills with SIGSYS, so no errno is returned. An exit
+        0 (EPERM) is accepted too: that is what a filter configured to return
+        an error instead of killing would produce."""
+        code, main_status = run_probe(mode, True)
+        if code == 1 and main_status == 0:
+            return "eperm"
         if code in (2, 3) and main_status == 31:
-            # SIGSYS, killed or killed-and-dumped: the filter stopped the
-            # syscall before it ran.
-            return 0
-        return 99
+            return "sigsys"
+        return f"unexpected {code}/{main_status}"
 
     start_all()
 
@@ -241,11 +253,13 @@ pkgs.testers.runNixOSTest {
         assert row, manual
         assert row[0].endswith(("EACCES", "EPERM")), row
 
-    # The call filter is the load-bearing lock-down: prove every named call is
-    # denied under the shipped unit, and that the same probe reaches each call
-    # under the same unit without its filter lines. One service start per
-    # attempt because a filtered call may kill its process.
+    # The call filter is the load-bearing lock-down. A probe that makes no
+    # forbidden call must run to completion under the shipped filter first, so
+    # a SIGSYS below is the tested call and not start-up. Then every named call
+    # must be stopped, and under the same unit minus its filter lines it must
+    # reach the call: succeed, or EFAULT for the two memory calls.
     machine.succeed("systemctl stop osfacts-privileged.service")
+    assert probe_exit("none", True) == 4
     modes = [
         "ptrace",
         "vm_read",
@@ -256,11 +270,12 @@ pkgs.testers.runNixOSTest {
         "resources",
     ]
     for mode in modes:
-        denied = probe_service(mode, True)
-        assert denied == 0, (mode, "not denied by the filter", denied)
+        outcome = filtered_outcome(mode)
+        assert outcome in ("sigsys", "eperm"), (mode, outcome)
     for mode in modes:
-        allowed = probe_service(mode, False)
-        assert allowed == 1, (mode, "not reached without a filter", allowed)
+        got = probe_exit(mode, False)
+        want = 3 if mode in ("vm_read", "vm_write") else 1
+        assert got == want, (mode, want, got)
 
     # Removing the socket on stop is what makes "absent" (ENOENT) different
     # from "present but refusing" for a consumer that later disables it.
