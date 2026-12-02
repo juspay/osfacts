@@ -5,6 +5,7 @@ Description=osfacts-privileged listening socket
 ListenStream=/run/osfacts-privileged/snapshot.sock
 SocketMode=0660
 SocketGroup=osfacts-privileged
+RemoveOnStop=yes
 
 [Install]
 WantedBy=sockets.target

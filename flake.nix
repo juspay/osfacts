@@ -22,17 +22,26 @@
 
       # The opt-in grant, importable by any flake. `defaultPackage` is this
       # flake's own package, so module, binary and unit files travel together;
-      # a consumer that pins osfacts differently overrides `package`.
-      nixosModules.default = { pkgs, ... }: import ./nix/module.nix {
-        defaultPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.osfacts;
+      # a consumer that pins osfacts differently overrides `package`. The
+      # outer function is what makes this a MODULE (a function returning a
+      # module is not one): it adds the configured inner module via `imports`.
+      nixosModules.default = { pkgs, ... }: {
+        imports = [
+          (import ./nix/module.nix {
+            defaultPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.osfacts;
+          })
+        ];
       };
 
       # The one lane that runs with root: the systemd grant and the kernel's
       # cross-user reads. Linux only — the helper does not exist elsewhere.
+      # It imports the EXPORTED module, so the entry point the README
+      # documents is the one under test.
       checks = platform.withPkgs (pkgs:
         pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           osfacts-privileged = import ./nix/vm-test.nix {
             inherit pkgs;
+            module = self.nixosModules.default;
             osfacts = self.packages.${pkgs.stdenv.hostPlatform.system}.osfacts;
           };
         });

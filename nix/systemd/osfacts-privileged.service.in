@@ -33,7 +33,7 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 UMask=0077
 SystemCallFilter=@system-service
-SystemCallFilter=~@privileged ~@resources
+SystemCallFilter=~@privileged @resources
 SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd kcmp
 # Deliberately UNSET, each for its own reason:
 #   PrivateUsers      — the capability would be namespaced and could not reach
@@ -41,8 +41,8 @@ SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd kcmp
 #   PrivateNetwork    — /proc/net/tcp is per network namespace; the helper
 #                       would read an empty listener table.
 #   ProcSubset=pid    — hides /proc/net, the listener table.
-#   ProtectProc       — its hidepid view would hide the processes this helper
-#                       exists to see.
+#   ProtectProc       — hidepid does not hide a CAP_SYS_PTRACE holder, so it
+#                       would change nothing for this service.
 #
 # No [Install]: the socket starts the service. `systemctl enable --now
 # osfacts-privileged.socket` is the whole enable step.
