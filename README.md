@@ -188,6 +188,120 @@ produces every time.
 
 ---
 
+## The opt-in privileged helper
+
+Two facts the kernel withholds from an ordinary user about other users'
+processes:
+
+- their working directory
+- which process holds each listening TCP port
+
+`osfacts` keeps reporting what it can read. On a Linux host whose admin opts
+in, `osfacts-privileged` answers those two for members of one group.
+
+- One fixed ask: host-wide start time, cwd, listening-port claims.
+- Ordinary V2 document plus a final `Z` line. A socket has no exit status, so a
+  cut-off write must not parse as a short answer.
+- No arguments. No settings. No target choice. No second question.
+- Started only by systemd's passed socket on fd 3. It never creates one.
+- It never reads from a connection. A caller that writes first still gets the
+  whole answer, then `ECONNRESET` instead of EOF — the kernel reporting bytes
+  nobody read. Completeness is the end marker, never a polite close.
+
+### One capability, not two
+
+`CAP_SYS_PTRACE` is the whole grant.
+
+| read | route | needs |
+| --- | --- | --- |
+| cwd | `readlink /proc/<pid>/cwd` | ptrace read |
+| port owner | `/proc/<pid>/fdinfo` → `mnt_id` + `ino` | ptrace read |
+| port owner, faster | `/proc/<pid>/fd` links | ptrace read + `CAP_DAC_READ_SEARCH` |
+
+The `fd` route is cheaper per descriptor but also needs search on the target's
+`fd` directory (`CAP_DAC_READ_SEARCH`, "read any file") — a second, much wider
+privilege. Measured in Rust release on one process holding 804 descriptors:
+
+| route | cost |
+| --- | ---: |
+| `fd` links | 4.8 µs/descriptor |
+| `fdinfo` | 11.1 µs/descriptor |
+
+About 2.3× more, for one capability instead of two.
+
+### Kernel floor: 5.14
+
+- Added in 5.14: the `ino:` line and the world-searchable `fdinfo` directory.
+- Older kernel, another user's process: `EACCES` (the directory is owner-only).
+- Older kernel, same-uid process: `EINVAL` (the entry has no `ino:`).
+- Never a shorter, plausible set.
+
+### What a group member learns
+
+- Every process's working directory.
+- Which pid holds each listening TCP port.
+- Not files, memory or environment. No choice of target.
+- A group member can make it scan back to back, one scan at a time.
+
+Enabling the helper widens what any consumer that can reach it shows.
+drishti's dashboard has no login, so anyone who can reach the dashboard sees
+these facts for that host.
+
+### What you are trusting
+
+The filter is what bounds a broken helper:
+
+- seccomp stops `ptrace`, `process_vm_readv`, `process_vm_writev`,
+  `pidfd_getfd`, `kcmp`, `@privileged` and `@resources`. Under the shipped
+  filter each is killed with `SIGSYS`; the VM proves each, with a no-filter
+  control.
+- the process is a throwaway non-root user with exactly `CAP_SYS_PTRACE`
+  (effective and bounding) and `NoNewPrivileges`.
+- it can still read every process's memory map and follow `/proc/<pid>/root`
+  with its own unprivileged file permissions. The mount sandbox is not the
+  boundary; the filter and the missing capabilities are.
+
+### Enabling it (NixOS)
+
+The package ships the unit files. The flake exports `nixosModules.default`. Off
+by default: no unit, no socket, no group.
+
+```nix
+services.osfacts-privileged = {
+  enable = true;
+  # package = osfacts;
+  # group = "osfacts-privileged";
+};
+users.users.you.extraGroups = [ "osfacts-privileged" ];
+```
+
+- `ProtectHome=yes` still returns the target's cwd; the VM proves it under a
+  `0700` home.
+- `PrivateNetwork` stays unset: `/proc/net/tcp` is per network namespace, so
+  the table would be empty. The VM's port claim proves the table is not.
+- `PrivateUsers` stays unset: the capability would not reach host processes.
+- `ProcSubset=pid` stays unset: it hides `/proc/net`.
+- `ProtectProc` is not set: `hidepid` does not hide a `CAP_SYS_PTRACE` holder,
+  so it would change nothing for this service.
+- `RemoveOnStop=yes`: a disabled helper leaves no socket path, so a consumer
+  sees `ENOENT` (absent), not `ECONNREFUSED` (present but refusing). The VM
+  stops the socket and checks the path is gone.
+
+The socket is `/run/osfacts-privileged/snapshot.sock`, mode `0660`, owned by
+the access group. The client verb is `privilegedSnapshot(path)`; it returns an
+ordinary `SnapshotReading` and requires the end marker.
+
+### Not NixOS
+
+1. `groupadd --system osfacts-privileged`
+2. `systemctl link /path/to/osfacts/lib/systemd/system/osfacts-privileged.socket /path/to/osfacts/lib/systemd/system/osfacts-privileged.service`
+3. `systemctl enable --now osfacts-privileged.socket`
+
+Then add the users who may ask to the group. The units carry the capability
+and the filter; nothing else to configure.
+
+---
+
 ## Known limitations (OS policy, not bugs)
 
 Same binary. Same questions. Kernel draws different lines.
@@ -195,7 +309,7 @@ Same binary. Same questions. Kernel draws different lines.
 | | Linux | Darwin |
 | --- | --- | --- |
 | always visible | name, real uid, RSS, CPU time, start (`/proc`) | pid/ppid/uid/state/nice/start/cmd (`kern.proc`); path via `proc_pidpath` |
-| needs same-uid or root | cwd, fd targets (port + socket-holder attribution) | full view: RSS, CPU, cwd, argv, fd attribution |
+| needs same-uid or root | cwd, fd targets (port + socket-holder attribution); the opt-in helper above recovers cwd and port owners for one group | full view: RSS, CPU, cwd, argv, fd attribution |
 | bound unix sockets | `/proc/net/unix`, world-readable → absence is proof | no table at all → `BLIND_OR_EMPTY`, never a claim of absence |
 | listeners if owner hidden | TCP table world-readable → unclaimed `L` | same-uid fd walk still claims; macOS 27+ gates host-wide PCB list without Apple platform signing |
 
@@ -229,8 +343,9 @@ Former `@kolu/port-scan` is dead: protocol here, policy in padi, `PortInfo` fold
 
 ## Testing
 
-Three lanes. Three questions. Every push and pull request
-(`.github/workflows/ci.yml`), each on linux **and** darwin.
+Four lanes. Four questions. Every push and pull request
+(`.github/workflows/ci.yml`). Lanes 1–3 run on linux **and** darwin; lane 4 is
+Linux only, because it is the one place a capability is granted.
 
 ### Lane 1 — did *we* break osfacts?
 
@@ -254,7 +369,7 @@ Three lanes. Three questions. Every push and pull request
 
 ### Lane 3 — did the reader drift from the writer?
 
-- `client-ts/` (`osfacts-client`): `tsc --noEmit` + 39 vitest tests, both platforms.
+- `client-ts/` (`osfacts-client`): `tsc --noEmit` + 46 vitest tests, both platforms.
 - Not only a parser: the client spawns a child, so the suite writes a real
   executable, `chmod`s it, and pins the errno the OS returns. Same reason as
   lanes 1 and 2 — the kernels disagree, so both get asked.
@@ -268,6 +383,31 @@ Three lanes. Three questions. Every push and pull request
 nix shell --impure --expr 'let pkgs = import ./nix/nixpkgs.nix {}; in [ pkgs.nodejs pkgs.pnpm ]' \
   -c bash -c 'cd client-ts && pnpm install && pnpm run typecheck && pnpm run test:unit'
 ```
+
+### Lane 4 — did the *grant* break?
+
+- `nix build .#checks.x86_64-linux.osfacts-privileged`: a NixOS VM. Root exists
+  only inside it.
+- Imports `nixosModules.default` — the exported module, not the file behind it.
+- Three users: one runs a listener under a private home, one is in the access
+  group, one is not. The group is a non-default name, so the module's override
+  is what the socket uses.
+- Proves: the member sees the other user's cwd and claimed port; the outsider
+  gets `EACCES`; the serving uid is not 0; `CapEff`/`CapBnd` are exactly
+  `CAP_SYS_PTRACE`; `NoNewPrivs` is 1; seccomp is filtering.
+- Derives a probe unit from the installed service file (only `ExecStart`
+  replaced). First, a probe that makes no forbidden call runs to completion
+  under the shipped filter. Then every named filtered call must be stopped —
+  the filter kills the process with `SIGSYS` (`ptrace`, `process_vm_readv`,
+  `process_vm_writev`, `pidfd_getfd`, `kcmp`, `@privileged`, `@resources`);
+  an exit 0 (`EPERM`) is accepted only as the shape a filter configured to
+  return an error instead of killing would produce. Finally, the same probe
+  under the same unit minus its `SystemCallFilter` lines must reach each call:
+  succeed, or fail with `EFAULT` (exit 5) for the two memory calls. A probe
+  that cannot fail proves nothing.
+- Stops the socket and checks the path is gone (`RemoveOnStop`).
+- Imports the module with `enable = false` on a second node: no socket, no
+  unit, no group.
 
 ---
 

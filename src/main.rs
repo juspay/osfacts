@@ -10,9 +10,6 @@
 
 mod cli;
 
-#[cfg(target_os = "linux")]
-mod linux;
-
 #[cfg(target_os = "macos")]
 mod darwin;
 
@@ -21,10 +18,11 @@ mod darwin;
 /// Each verb below is then ONE line with no `#[cfg]` of its own — the same
 /// five-branch dispatch written once instead of once per verb, which is what a
 /// per-verb doc comment reading "same law as the one above" was standing in
-/// for. A fourth verb inherits the dispatch for free, and — through [`take`]
-/// and `Document::normalize` — the row-ordering step with it.
+/// for. A fourth verb inherits the dispatch for free, and — through
+/// `Document::normalize`, which every writer runs — the row-ordering step
+/// with it.
 #[cfg(target_os = "linux")]
-use linux as platform;
+use osfacts::linux as platform;
 #[cfg(target_os = "macos")]
 use darwin as platform;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -44,7 +42,7 @@ use unsupported as platform;
 /// means "no facts", which is what it says), so they keep the empty document.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod unsupported {
-    use crate::cli::{HostArgs, SnapshotArgs, SocketHoldersArgs};
+    use osfacts::ask::{HostArgs, SnapshotArgs, SocketHoldersArgs};
     use osfacts::{HostSnapshot, Snapshot, SocketHolders};
 
     pub fn snapshot(_args: &SnapshotArgs) -> Snapshot {
@@ -67,9 +65,9 @@ fn main() -> ExitCode {
     // Version line is mandatory even on error paths: a consumer built against
     // another revision fails loudly instead of parsing a half-shape into zero.
     match cli::parse(std::env::args_os().skip(1)) {
-        Ok(Command::Snapshot(args)) => emit(&take(platform::snapshot(&args)), args.json),
-        Ok(Command::SocketHolders(args)) => emit(&take(platform::socket_holders(&args)), args.json),
-        Ok(Command::Host(args)) => emit(&take(platform::host(&args)), args.json),
+        Ok(Command::Snapshot(args)) => emit(&mut platform::snapshot(&args), args.json),
+        Ok(Command::SocketHolders(args)) => emit(&mut platform::socket_holders(&args), args.json),
+        Ok(Command::Host(args)) => emit(&mut platform::host(&args), args.json),
         // The discards below are the end of the line: stderr is the only place
         // left to report anything, so a failure to write there has no channel
         // of its own. The exit code still carries the outcome.
@@ -86,7 +84,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn emit(doc: &dyn Document, json: bool) -> ExitCode {
+fn emit(doc: &mut dyn Document, json: bool) -> ExitCode {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let written = if json {
@@ -111,18 +109,6 @@ fn exit_code(doc: &dyn Document) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
-}
-
-/// Take a sensor's reading and put it in document order.
-///
-/// One taker for every verb, because row order belongs to the SCHEMA, not to a
-/// sensor: normalize here, once, so both platforms emit the same TSV for the
-/// same facts. Each document says for itself what its order is (a
-/// `HostSnapshot` inherits the do-nothing default), so a fourth verb genuinely
-/// inherits this dispatch instead of arriving with a wrapper of its own.
-fn take<D: Document>(mut doc: D) -> D {
-    doc.normalize();
-    doc
 }
 
 fn write_version_only() -> io::Result<()> {

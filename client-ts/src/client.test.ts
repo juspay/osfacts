@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect, Fiber } from "effect";
@@ -18,6 +19,7 @@ import {
   parseSnapshotOutput,
   parseSocketHoldersOutput,
   OSFACTS_FORMAT_VERSION,
+  privilegedSnapshot,
   snapshotHost,
   snapshotPids,
   snapshotPidsSync,
@@ -659,5 +661,106 @@ describe("foldSocketOccupancy refuses a contradictory document", () => {
     expect(foldSocketOccupancy(parseSocketHoldersOutput("V\t2\n"))).toEqual({
       kind: "none",
     });
+  });
+});
+
+/**
+ * Serve one body on a real unix socket at a temp path. The helper's contract
+ * starts at the connect(2), so a mocked client would miss the errno and EOF
+ * rules this verb exists to pin.
+ */
+async function served<T>(
+  body: string,
+  runAgainst: (path: string) => Promise<T>,
+): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), "osfacts-privileged-"));
+  const path = join(dir, "snapshot.sock");
+  const server = createServer((socket) => {
+    socket.end(body);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, resolve);
+  });
+  try {
+    return await runAgainst(path);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+describe("privilegedSnapshot", () => {
+  it("reads the helper's terminated document with the ordinary parser", async () => {
+    const body = [
+      "V\t2",
+      "S\t42\t1700000000000000",
+      'CWD\t42\t"/home/worker"',
+      "L\tclaimed\t42\t1000\t4242\t0100007f",
+      "Z",
+      "",
+    ].join("\n");
+    await served(body, async (path) => {
+      const reading = await run(privilegedSnapshot(path));
+      expect(reading.startTimes).toEqual([
+        { pid: 42, startUnixUs: 1_700_000_000_000_000 },
+      ]);
+      expect(reading.cwds).toEqual([{ pid: 42, cwd: "/home/worker" }]);
+      expect(reading.ports).toEqual([
+        {
+          status: "claimed",
+          pid: 42,
+          uid: 1000,
+          port: 4242,
+          address: "0100007f",
+        },
+      ]);
+    });
+  });
+
+  /** A socket has no exit status. Without the marker a write that stopped
+   *  halfway is indistinguishable from a short, healthy answer. */
+  it("refuses a document that lost its end marker", async () => {
+    await served('V\t2\nCWD\t42\t"/home/worker"\n', async (path) => {
+      await expect(run(privilegedSnapshot(path))).rejects.toBeInstanceOf(
+        OsfactsParseError,
+      );
+    });
+  });
+
+  it("still applies the version gate before the marker is checked", async () => {
+    await served("V\t3\n", async (path) => {
+      await expect(run(privilegedSnapshot(path))).rejects.toBeInstanceOf(
+        OsfactsVersionError,
+      );
+    });
+  });
+
+  /** A row whose last field happens to be `Z` is not an end marker. */
+  it("requires the marker as its own line", async () => {
+    await served("V\t2\nP\t42\t1\tZ\n", async (path) => {
+      await expect(run(privilegedSnapshot(path))).rejects.toBeInstanceOf(
+        OsfactsParseError,
+      );
+    });
+  });
+
+  /** `ENOENT` is how a consumer tells "this host has no helper" from
+   *  "the helper is present but failing". It rides in the cause, not in the
+   *  message text. */
+  it("surfaces a missing socket as ENOENT in the spawn error's cause", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "osfacts-privileged-"));
+    const path = join(dir, "absent.sock");
+    try {
+      const error = await run(privilegedSnapshot(path)).then(
+        () => undefined,
+        (cause: unknown) => cause,
+      );
+      expect(error).toBeInstanceOf(OsfactsSpawnError);
+      if (!(error instanceof OsfactsSpawnError)) throw error;
+      expect(error.cause).toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

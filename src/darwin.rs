@@ -4,7 +4,7 @@
 
 #![cfg(target_os = "macos")]
 
-use crate::cli::{HostArgs, Scope, SnapshotArgs, SocketHoldersArgs};
+use osfacts::ask::{HostArgs, Scope, SnapshotArgs, SocketHoldersArgs};
 use osfacts::{
     attribute_host_listeners, blind_or_empty, darwin_sockaddr_un_path, decode_host_listeners,
     hex_bytes, sanitize_name, slot_from_vflag, source_error, AddressSlot, Attribution, Cpu, Disk,

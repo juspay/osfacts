@@ -5,6 +5,16 @@ use std::io::{self, Write};
 
 pub const SCHEMA_VERSION: u32 = 2;
 
+/// The last line of a document carried over a channel that has no exit status
+/// — the helper's unix socket.
+///
+/// A process can say "this is all of it" with its exit code. A socket cannot:
+/// the reader only sees bytes stop arriving. So a cut-off write and a short
+/// answer would be the same document. The marker is what separates them, and
+/// it is written only by the socket verb; `osfacts`'s stdout document is
+/// unchanged.
+pub const END_MARKER: &str = "Z";
+
 /// The V2 facet vocabulary — the one noun `U` and `E` rows are spelled in.
 ///
 /// This enum is the *only* place a facet name exists on the producer side: a
@@ -267,15 +277,19 @@ pub struct Snapshot {
 /// `write_tsv` / `write_json` / `has_facts` twice, and a fourth document would
 /// have had to remember the forwarding as well as the method.
 pub trait Document {
-    fn write_tsv(&self, out: &mut dyn Write) -> io::Result<()>;
-    fn write_json(&self, out: &mut dyn Write) -> io::Result<()>;
+    /// Serialize the document as it stands. An implementation detail: callers
+    /// use [`Document::write_tsv`], which normalizes first. The raw form stays
+    /// on the trait because each document owns its row shape.
+    fn write_tsv_unordered(&self, out: &mut dyn Write) -> io::Result<()>;
+    fn write_json_unordered(&self, out: &mut dyn Write) -> io::Result<()>;
     /// Did this reading carry any fact? An exhaustive destructure in every
     /// impl, so a new field is a compile error until it is classified.
     fn has_facts(&self) -> bool;
     /// The sources that went blind — what the exit code is decided against.
     fn errors(&self) -> &[SourceError];
-    /// Total, platform-independent row order. Called once by `main`, after the
-    /// platform sensor returns and before anything is written.
+    /// Total, platform-independent row order. Called by [`Document::write_tsv`]
+    /// and [`Document::write_json`], the only emit paths, so a binary cannot
+    /// emit an unordered document by forgetting it.
     ///
     /// Row order is a property of the DOCUMENT, so it belongs on this trait
     /// rather than as an inherent method two of the three types happened to
@@ -283,6 +297,19 @@ pub trait Document {
     /// which existed only to explain that it did nothing. The default is the
     /// do-nothing one, for a document with no per-pid row vectors to order.
     fn normalize(&mut self) {}
+
+    /// Normalize, then write. The ONE emit path for every binary, so a new
+    /// document cannot skip the order the schema promises.
+    fn write_tsv(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        self.normalize();
+        self.write_tsv_unordered(out)
+    }
+
+    /// Normalize, then write JSON. Same rule as the TSV twin.
+    fn write_json(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        self.normalize();
+        self.write_json_unordered(out)
+    }
 }
 
 impl Snapshot {
@@ -304,6 +331,16 @@ impl Snapshot {
         push_unreadable_row(&mut self.unreadable, pid, facet, err);
     }
 
+    /// Normalize, write the TSV document, then its end marker.
+    ///
+    /// Used only where the transport has no exit status (see [`END_MARKER`]).
+    /// The marker follows the whole document and precedes the final flush, so
+    /// a reader that got the marker got every row before it.
+    pub fn write_tsv_terminated(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        self.write_tsv(out)?;
+        writeln!(out, "{END_MARKER}")?;
+        out.flush()
+    }
 }
 
 impl Document for Snapshot {
@@ -337,7 +374,7 @@ impl Document for Snapshot {
             || !unreadable.is_empty()
     }
 
-    fn write_tsv(&self, out: &mut dyn Write) -> io::Result<()> {
+    fn write_tsv_unordered(&self, out: &mut dyn Write) -> io::Result<()> {
         writeln!(out, "V\t{}", self.version)?;
         write_procs(out, &self.procs)?;
         for m in &self.memory {
@@ -374,7 +411,7 @@ impl Document for Snapshot {
         out.flush()
     }
 
-    fn write_json(&self, out: &mut dyn Write) -> io::Result<()> {
+    fn write_json_unordered(&self, out: &mut dyn Write) -> io::Result<()> {
         write_json(self, out)
     }
 
@@ -550,7 +587,6 @@ impl SocketHolders {
     pub fn push_unreadable(&mut self, pid: u32, facet: Facet, err: i32) {
         push_unreadable_row(&mut self.unreadable, pid, facet, err);
     }
-
 }
 
 impl Document for SocketHolders {
@@ -571,7 +607,7 @@ impl Document for SocketHolders {
         !holders.is_empty() || !procs.is_empty() || !unreadable.is_empty()
     }
 
-    fn write_tsv(&self, out: &mut dyn Write) -> io::Result<()> {
+    fn write_tsv_unordered(&self, out: &mut dyn Write) -> io::Result<()> {
         writeln!(out, "V\t{}", self.version)?;
         for h in &self.holders {
             let (status, pid) = attribution_columns(h);
@@ -583,7 +619,7 @@ impl Document for SocketHolders {
         out.flush()
     }
 
-    fn write_json(&self, out: &mut dyn Write) -> io::Result<()> {
+    fn write_json_unordered(&self, out: &mut dyn Write) -> io::Result<()> {
         write_json(self, out)
     }
 
@@ -737,7 +773,7 @@ impl Document for HostSnapshot {
             || !disks.is_empty()
     }
 
-    fn write_tsv(&self, out: &mut dyn Write) -> io::Result<()> {
+    fn write_tsv_unordered(&self, out: &mut dyn Write) -> io::Result<()> {
         writeln!(out, "V\t{}", self.version)?;
         if let Some(v) = &self.load {
             writeln!(out, "HLOAD\t{}\t{}\t{}", v.one, v.five, v.fifteen)?;
@@ -779,7 +815,7 @@ impl Document for HostSnapshot {
         out.flush()
     }
 
-    fn write_json(&self, out: &mut dyn Write) -> io::Result<()> {
+    fn write_json_unordered(&self, out: &mut dyn Write) -> io::Result<()> {
         write_json(self, out)
     }
 

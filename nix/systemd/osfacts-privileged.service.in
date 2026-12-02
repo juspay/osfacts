@@ -1,0 +1,48 @@
+[Unit]
+Description=osfacts-privileged — other users' working directory and port owners
+Requires=osfacts-privileged.socket
+
+[Service]
+ExecStart=@out@/bin/osfacts-privileged
+# DynamicUser derives its name from the unit name by default, which is also
+# the access group's name — an explicit, distinct name keeps the throwaway
+# identity and the ACL group apart.
+User=osfacts-priv
+Group=osfacts-priv
+DynamicUser=yes
+AmbientCapabilities=CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_SYS_PTRACE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd kcmp
+# Deliberately UNSET, each for its own reason:
+#   PrivateUsers      — the capability would be namespaced and could not reach
+#                       host processes, which is the whole point.
+#   PrivateNetwork    — /proc/net/tcp is per network namespace; the helper
+#                       would read an empty listener table.
+#   ProcSubset=pid    — hides /proc/net, the listener table.
+#   ProtectProc       — hidepid does not hide a CAP_SYS_PTRACE holder, so it
+#                       would change nothing for this service.
+#
+# No [Install]: the socket starts the service. `systemctl enable --now
+# osfacts-privileged.socket` is the whole enable step.

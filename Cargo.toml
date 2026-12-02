@@ -14,6 +14,10 @@ path = "src/main.rs"
 name = "osfacts-listener"
 path = "src/bin/osfacts-listener.rs"
 
+[[bin]]
+name = "osfacts-privileged"
+path = "src/bin/osfacts-privileged.rs"
+
 # Lane 2 cucumber harness — only does work when OSFACTS_LIVE=1.
 [[test]]
 name = "live_oracle"

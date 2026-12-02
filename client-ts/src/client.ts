@@ -36,11 +36,13 @@
  */
 
 import { execFile, execFileSync } from "node:child_process";
+import { createConnection } from "node:net";
 import { Effect } from "effect";
 import {
   assertBinPath,
   CHILD_OPTIONS,
   failureDocument,
+  OSFACTS_COMMAND_TIMEOUT_MS,
   spawnFailure,
 } from "./childFailure.ts";
 import {
@@ -1030,6 +1032,120 @@ export function snapshotPidsSync(
     : parseSnapshotOutput(
         runOsfactsSync(bin, snapshotArgs("--pids", pids, facets)),
       );
+}
+
+/** The helper ends every answer with this line, because a socket has no exit
+ *  status: without it a write that stopped early would parse as a short, valid
+ *  document. Rust's `END_MARKER` is the other half of this pin. */
+const PRIVILEGED_END_MARKER = "Z";
+
+function socketErrorCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error))
+    return undefined;
+  const code = error.code;
+  return typeof code === "string" ? code : undefined;
+}
+
+function socketFailure(
+  socketPath: string,
+  error: unknown,
+): OsfactsSpawnError {
+  const code = socketErrorCode(error);
+  const detail =
+    code ??
+    (error instanceof Error ? error.message : "unknown socket failure");
+  return new OsfactsSpawnError({
+    message: `osfacts-privileged at ${socketPath} could not be read: ${detail}`,
+    cause: error,
+  });
+}
+
+/**
+ * Read one whole document from the helper's unix socket.
+ *
+ * The deadline is the same one a spawned child gets: the helper answers a
+ * host-wide ask in one write, and a caller that waits forever is a wedged
+ * poll. The connection is read to EOF because the server half-closes after
+ * the marker; a caller that stops early never gets a complete document, which
+ * is why this does not stream.
+ */
+function readPrivilegedDocument(
+  socketPath: string,
+): Effect.Effect<string, OsfactsClientError> {
+  return Effect.suspend(() => {
+    if (socketPath.length === 0)
+      return Effect.fail(
+        new OsfactsSpawnError({
+          message: "privilegedSnapshot: socket path is empty",
+        }),
+      );
+    return Effect.callback<string, OsfactsClientError>((resume) => {
+      const chunks: Buffer[] = [];
+      let settled = false;
+      let deadline: NodeJS.Timeout | undefined;
+      const finish = (result: Effect.Effect<string, OsfactsClientError>) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        resume(result);
+      };
+      const socket = createConnection(socketPath);
+      deadline = setTimeout(() => {
+        socket.destroy();
+        finish(
+          Effect.fail(
+            socketFailure(
+              socketPath,
+              new Error(
+                `no answer within ${OSFACTS_COMMAND_TIMEOUT_MS} ms`,
+              ),
+            ),
+          ),
+        );
+      }, OSFACTS_COMMAND_TIMEOUT_MS);
+      socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+      socket.on("error", (error) => {
+        socket.destroy();
+        finish(Effect.fail(socketFailure(socketPath, error)));
+      });
+      socket.on("end", () => {
+        finish(Effect.succeed(Buffer.concat(chunks).toString("utf8")));
+      });
+      return Effect.sync(() => {
+        clearTimeout(deadline);
+        socket.destroy();
+      });
+    });
+  });
+}
+
+/**
+ * The opt-in helper's fixed answer: a host-wide snapshot of start times,
+ * working directories and listening-port owners, read over its unix socket.
+ *
+ * The document is the ordinary V2 snapshot shape plus an end marker, so the
+ * version gate and parser are the ones every other verb uses. The marker is
+ * required: a missing one is a parse error, never a short answer. A failed
+ * connect is an {@link OsfactsSpawnError} whose `cause` carries the runtime's
+ * errno — `ENOENT` there is "the helper is not installed on this host", which
+ * is not an error the consumer should report.
+ */
+export function privilegedSnapshot(
+  socketPath: string,
+): Effect.Effect<SnapshotReading, OsfactsClientError> {
+  return Effect.flatMap(readPrivilegedDocument(socketPath), (body) =>
+    attempt(() => {
+      // Version first: a helper from another revision is the expected failure
+      // in the field, and its document may not end the way this one does.
+      bodyRows(body);
+      const marker = `${PRIVILEGED_END_MARKER}\n`;
+      if (!body.endsWith(`\n${marker}`))
+        throw new OsfactsParseError({
+          message: `osfacts-privileged document did not end with its end marker line (last bytes: ${JSON.stringify(body.slice(-40))})`,
+        });
+      return parseSnapshotOutput(body.slice(0, -marker.length));
+    }),
+  );
 }
 
 /**

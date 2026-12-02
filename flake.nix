@@ -9,9 +9,12 @@
 # is closed here: the pin came along with the directory (same revision), and
 # the import is no longer relative to a repository above.
 {
-  outputs = { ... }:
+  outputs = { self }:
     let
       platform = import ./nix/each-system.nix;
+      # One selector for "this flake's osfacts on that system": the module
+      # default and the VM check must not name the package twice.
+      osfactsFor = pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.osfacts;
     in
     {
       packages = platform.withPkgs (pkgs:
@@ -19,6 +22,32 @@
           osfacts = import ./default.nix { inherit pkgs; };
         in
         { inherit osfacts; default = osfacts; });
+
+      # The opt-in grant, importable by any flake. `defaultPackage` is this
+      # flake's own package, so module, binary and unit files travel together;
+      # a consumer that pins osfacts differently overrides `package`. The
+      # outer function is what makes this a MODULE (a function returning a
+      # module is not one): it adds the configured inner module via `imports`.
+      nixosModules.default = { pkgs, ... }: {
+        imports = [
+          (import ./nix/module.nix {
+            defaultPackage = osfactsFor pkgs;
+          })
+        ];
+      };
+
+      # The one lane that runs with root: the systemd grant and the kernel's
+      # cross-user reads. Linux only — the helper does not exist elsewhere.
+      # It imports the EXPORTED module, so the entry point the README
+      # documents is the one under test.
+      checks = platform.withPkgs (pkgs:
+        pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          osfacts-privileged = import ./nix/vm-test.nix {
+            inherit pkgs;
+            module = self.nixosModules.default;
+            osfacts = osfactsFor pkgs;
+          };
+        });
 
       # The toolchains the two non-sandboxed lanes need, from the same pin the
       # package builds against. `nix develop` evaluates purely — npins fetches

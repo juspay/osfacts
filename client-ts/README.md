@@ -53,6 +53,13 @@ rather than a platform command layer — the child-level timeout stays
 kernel-enforced, and the exit-status rules below keep reading node's own error
 shapes.
 
+`privilegedSnapshot(socketPath)` is the socket twin, not a spawn: it connects
+to the opt-in helper's unix socket with the same command deadline, requires the
+end-marker line, then runs the same version gate and parser. Its reading is an
+ordinary `SnapshotReading`; a missing socket is an `OsfactsSpawnError` whose
+`cause` carries `ENOENT`, which is how a consumer tells "not installed" from
+"present but failing".
+
 Three functions are a deliberate SYNC ISLAND and stay synchronous, throwing
 rather than failing: `snapshotPidsSync`, `processIdentity`, and
 `processIdentityFromEnv`. Their consumers' single-instance gate is a
@@ -104,6 +111,9 @@ which is exactly the mistake a per-consumer copy makes.
   verb's output to another's parser is a loud error, not a silently empty
   field, and `mem` can mean process RSS in one and host RAM in the other
   without a consumer matching across them by accident.
+- Read the opt-in helper's document over its unix socket
+  (`privilegedSnapshot`). Same version gate and parser; the end-marker line is
+  mandatory, so a cut-off answer is a parse error rather than a short reading.
 - Refuse a document the binary wrote while REFUSING the ask. The version line
   is written on the usage path too, so only exit 1 — the documented
   "V line, then E rows" total failure — is parsed. An older binary that lacks

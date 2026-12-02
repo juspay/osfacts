@@ -1,23 +1,58 @@
 //! Linux readers. OS failures stay typed: per-pid failures become `U`, global
 //! requested-source failures become `E` and a non-zero command exit.
 
-use crate::cli::{HostArgs, Scope, SnapshotArgs, SocketHoldersArgs};
-use osfacts::{
-    blind_or_empty, decode_proc_hex, hex_bytes, sanitize_name, source_error, Attribution, Cpu,
-    Disk, Facet, HostMemory, HostSnapshot, Load, Memory, Network, Port, Proc, ProcessArgv,
-    unix_socket_inodes, ProcessCpuTime, ProcessCwd, ProcessStatus, ProcessUid, Snapshot,
-    SocketHolders, StartTime, Swap,
+use crate::ask::{HostArgs, Scope, SnapshotArgs, SocketHoldersArgs};
+use crate::{
+    blind_or_empty, decode_proc_hex, hex_bytes, sanitize_name, source_error, unix_socket_inodes,
+    Attribution, Cpu, Disk, Facet, HostMemory, HostSnapshot, Load, Memory, Network, Port, Proc,
+    ProcessArgv, ProcessCpuTime, ProcessCwd, ProcessStatus, ProcessUid, Snapshot, SocketHolders,
+    StartTime, Swap,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::os::fd::RawFd;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::thread;
+use std::time::{Duration, Instant};
 
 const TCP_LISTEN: &str = "0A";
 
 pub fn snapshot(args: &SnapshotArgs) -> Snapshot {
+    snapshot_with(args, |pids| Ok(socket_inodes_for_pids(pids)))
+}
+
+/// The helper's one fixed ask: host-wide start time, cwd and listening ports.
+///
+/// `socket_mnt` is the kernel mount every socket file sits on, learned from
+/// the helper's own passed listener. Port owners are then read from
+/// `/proc/<pid>/fdinfo`, which needs less privilege than the `fd` links the
+/// unprivileged reader walks: ptrace read access alone (so one capability,
+/// not two). Without that mount id the ports facet is reported blind — with
+/// the mount read's own errno, not an invented one — rather than guessed.
+pub fn privileged_snapshot(socket_mnt: Result<u64, i32>) -> Snapshot {
+    let args = SnapshotArgs {
+        start_time: true,
+        cwd: true,
+        ports: true,
+        ..SnapshotArgs::default()
+    };
+    snapshot_with(&args, |pids| match socket_mnt {
+        Ok(mnt) => Ok(fdinfo_socket_inodes_for_pids(pids, mnt)),
+        Err(err) => Err(("proc_self_fdinfo", err)),
+    })
+}
+
+/// The shared snapshot body. `scan_ports` is the one thing the two binaries
+/// do differently, so it is the one thing passed in: everything else — pid
+/// enumeration, the facet readers, attribution, and row shapes — is written
+/// once here.
+fn snapshot_with<F>(args: &SnapshotArgs, scan_ports: F) -> Snapshot
+where
+    F: FnOnce(&[u32]) -> Result<Vec<(u32, Result<HashSet<u64>, i32>)>, (&'static str, i32)>,
+{
     let mut snap = Snapshot::new();
     let pids = match collect_pids(&args.scope, &mut snap) {
         Ok(pids) => pids,
@@ -184,30 +219,39 @@ pub fn snapshot(args: &SnapshotArgs) -> Snapshot {
 
     if args.ports {
         match load_listeners() {
-            Ok(listeners) => {
-                let mut claims = HashMap::<u64, u32>::new();
-                for (pid, result) in socket_inodes_for_pids(&pids) {
-                    match result {
-                        Ok(inodes) => {
-                            for inode in inodes {
-                                claims.entry(inode).or_insert(pid);
+            Ok(listeners) => match scan_ports(&pids) {
+                Ok(scan) => {
+                    let mut claims = HashMap::<u64, u32>::new();
+                    for (pid, result) in scan {
+                        match result {
+                            Ok(inodes) => {
+                                for inode in inodes {
+                                    claims.entry(inode).or_insert(pid);
+                                }
                             }
+                            Err(err) => snap.push_unreadable(pid, Facet::Ports, err),
                         }
-                        Err(err) => snap.push_unreadable(pid, Facet::Ports, err),
                     }
+                    snap.ports = listeners
+                        .into_iter()
+                        .map(|listener| Port {
+                            attribution: claims
+                                .get(&listener.inode)
+                                .map_or(Attribution::Unclaimed, |&pid| Attribution::Claimed {
+                                    pid,
+                                }),
+                            uid: Some(listener.uid),
+                            port: listener.port,
+                            address: hex_bytes(&listener.addr),
+                        })
+                        .collect();
                 }
-                snap.ports = listeners
-                    .into_iter()
-                    .map(|listener| Port {
-                        attribution: claims
-                            .get(&listener.inode)
-                            .map_or(Attribution::Unclaimed, |&pid| Attribution::Claimed { pid }),
-                        uid: Some(listener.uid),
-                        port: listener.port,
-                        address: hex_bytes(&listener.addr),
-                    })
-                    .collect();
-            }
+                // The walk went blind before it named anyone. Emitting the
+                // listeners as `unclaimed` would answer "nobody holds these"
+                // from a search that never ran, so the whole facet is named
+                // instead and no `L` row is written.
+                Err((source, err)) => snap.errors.push(source_error(source, Facet::Ports, err)),
+            },
             // `/proc/net/tcp{,6}` is the only listener source on linux, so its
             // silence costs the whole listener set, claimed rows included.
             Err((source, err)) => snap.errors.push(source_error(source, Facet::Ports, err)),
@@ -642,7 +686,12 @@ fn parse_proc_net(body: &str, out: &mut Vec<Listener>) -> io::Result<()> {
     }
     Ok(())
 }
-fn socket_inodes(pid: u32) -> Result<HashSet<u64>, i32> {
+/// Socket inodes held by one pid, read from its `/proc/<pid>/fd` links.
+///
+/// This is the unprivileged route: a link target is per-descriptor ptrace
+/// read, and the directory itself needs `CAP_DAC_READ_SEARCH` for another
+/// user's descriptors. `osfacts` keeps it byte for byte.
+pub fn socket_inodes(pid: u32) -> Result<HashSet<u64>, i32> {
     let mut out = HashSet::new();
     for name in read_dir_names(&format!("/proc/{pid}/fd"))? {
         if let Ok(target) = fs::read_link(format!("/proc/{pid}/fd/{name}")) {
@@ -659,22 +708,147 @@ fn socket_inodes(pid: u32) -> Result<HashSet<u64>, i32> {
     Ok(out)
 }
 
+/// The kernel mount every socket file lives on, learned from one descriptor
+/// this process already holds.
+///
+/// `/proc/self/fdinfo/<fd>` is world-readable for our own descriptor, and its
+/// `mnt_id` names the one mount all sockets share. It costs nothing and needs
+/// no privilege.
+pub fn socket_mount_id(fd: RawFd) -> Result<u64, i32> {
+    let body = read_string(&format!("/proc/self/fdinfo/{fd}"))?;
+    fdinfo_field(&body, "mnt_id")
+}
+
+/// Socket inodes held by one pid, read from `/proc/<pid>/fdinfo` entries whose
+/// `mnt_id` is the socket mount's.
+///
+/// The `fdinfo` directory is mode 0555 and each entry is ptrace-read gated, so
+/// this route needs `CAP_SYS_PTRACE` alone — no search permission on the
+/// target's `fd` directory, which is what made the `fd`-link route need a
+/// second capability. Kernel 5.14 added both the `ino:` line and the 0555
+/// directory. Before that another user's process reports `EACCES` (its
+/// `fdinfo` directory is owner-only), while a readable pid whose entry lacks
+/// `ino:` reports `EINVAL` — never a silently shorter set.
+///
+/// An entry missing `ino` or `mnt_id` is `EINVAL` for the whole pid: the
+/// kernel's format is all-or-nothing, and skipping the entry would hand back a
+/// set that looks complete.
+pub fn fdinfo_socket_inodes(pid: u32, socket_mnt: u64) -> Result<HashSet<u64>, i32> {
+    let mut out = HashSet::new();
+    for name in read_dir_names(&format!("/proc/{pid}/fdinfo"))? {
+        // A descriptor can close between the directory read and this open —
+        // including the scanner's own directory fd, which the listing names.
+        // It is gone, so it holds nothing; that is not a format the reader
+        // cannot understand.
+        let body = match read_string(&format!("/proc/{pid}/fdinfo/{name}")) {
+            Ok(body) => body,
+            Err(libc::ENOENT) => continue,
+            Err(err) => return Err(err),
+        };
+        let mnt_id = fdinfo_field(&body, "mnt_id")?;
+        let ino = fdinfo_field(&body, "ino")?;
+        if mnt_id == socket_mnt {
+            out.insert(ino);
+        }
+    }
+    Ok(out)
+}
+
+/// One decimal field of an `fdinfo` entry.
+fn fdinfo_field(body: &str, key: &str) -> Result<u64, i32> {
+    body.lines()
+        .find_map(|line| {
+            line.strip_prefix(key)
+                .and_then(|rest| rest.strip_prefix(':'))
+                .map(str::trim)
+        })
+        .ok_or(libc::EINVAL)?
+        .parse()
+        .map_err(|_| libc::EINVAL)
+}
+
+/// Write the helper's document to one connection under ONE deadline for the
+/// whole answer.
+///
+/// `set_write_timeout` bounds each `write(2)`, so a caller that reads a trickle
+/// could otherwise hold the one-at-a-time loop for the length of the document.
+/// Every write instead gets the time left; no time left is a timeout before
+/// the syscall. The end marker is part of the document, so a complete marker
+/// also means every row was written inside the deadline.
+pub fn write_terminated_with_deadline(
+    snapshot: &mut Snapshot,
+    stream: &UnixStream,
+    deadline: Duration,
+) -> io::Result<()> {
+    let ends = Instant::now() + deadline;
+    let mut out = io::BufWriter::new(DeadlineStream { stream, ends });
+    snapshot.write_tsv_terminated(&mut out)?;
+    out.flush()
+}
+
+/// The per-write side of [`write_terminated_with_deadline`].
+struct DeadlineStream<'a> {
+    stream: &'a UnixStream,
+    ends: Instant,
+}
+
+impl Write for DeadlineStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let left = self
+            .ends
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(answer_timed_out)?;
+        self.stream.set_write_timeout(Some(left))?;
+        match (&*self.stream).write(buf) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Err(answer_timed_out()),
+            other => other,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn answer_timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "answer write deadline elapsed")
+}
+
 fn socket_inodes_for_pids(pids: &[u32]) -> Vec<(u32, Result<HashSet<u64>, i32>)> {
+    scan_pids(pids, socket_inodes)
+}
+
+fn fdinfo_socket_inodes_for_pids(
+    pids: &[u32],
+    socket_mnt: u64,
+) -> Vec<(u32, Result<HashSet<u64>, i32>)> {
+    scan_pids(pids, |pid| fdinfo_socket_inodes(pid, socket_mnt))
+}
+
+/// The per-pid fan-out, shared by both socket readers. One definition of the
+/// worker split, because the two readers must cost the same in coordination
+/// even though they differ in what they read.
+fn scan_pids<F>(pids: &[u32], scan: F) -> Vec<(u32, Result<HashSet<u64>, i32>)>
+where
+    F: Fn(u32) -> Result<HashSet<u64>, i32> + Sync,
+{
     const PIDS_PER_WORKER: usize = 64;
     const MAX_WORKERS: usize = 8;
 
     let workers = pids.len().div_ceil(PIDS_PER_WORKER).min(MAX_WORKERS);
     if workers <= 1 {
-        return pids.iter().map(|&pid| (pid, socket_inodes(pid))).collect();
+        return pids.iter().map(|&pid| (pid, scan(pid))).collect();
     }
     let chunk_len = pids.len().div_ceil(workers);
     thread::scope(|scope| {
         pids.chunks(chunk_len)
             .map(|chunk| {
+                let scan = &scan;
                 scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|&pid| (pid, socket_inodes(pid)))
+                        .map(|&pid| (pid, scan(pid)))
                         .collect::<Vec<_>>()
                 })
             })
@@ -907,4 +1081,30 @@ fn last_errno() -> i32 {
     io::Error::last_os_error()
         .raw_os_error()
         .unwrap_or(libc::EIO)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fdinfo_field;
+
+    #[test]
+    fn a_normal_fdinfo_entry_reads_both_fields() {
+        let entry = "pos:\t0\nflags:\t02000002\nmnt_id:\t25\nino:\t12345\n";
+        assert_eq!(fdinfo_field(entry, "mnt_id"), Ok(25));
+        assert_eq!(fdinfo_field(entry, "ino"), Ok(12345));
+    }
+
+    /// The pre-5.14 shape: the pid is readable, but the entry carries no
+    /// inode. Whole-pid `EINVAL`, never a skip that would look complete.
+    #[test]
+    fn an_entry_without_ino_is_einval() {
+        let entry = "pos:\t0\nflags:\t02000002\nmnt_id:\t25\n";
+        assert_eq!(fdinfo_field(entry, "ino"), Err(libc::EINVAL));
+    }
+
+    #[test]
+    fn a_non_numeric_field_is_einval() {
+        let entry = "mnt_id:\tnot-a-number\nino:\t1\n";
+        assert_eq!(fdinfo_field(entry, "mnt_id"), Err(libc::EINVAL));
+    }
 }
