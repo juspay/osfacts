@@ -9,7 +9,7 @@
 //! platforms' holder readers stand on — the pieces proptest and unit tests pin
 //! without touching the OS.
 
-pub mod cli;
+pub mod ask;
 pub mod decode;
 #[cfg(target_os = "linux")]
 pub mod linux;

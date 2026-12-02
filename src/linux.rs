@@ -1,7 +1,7 @@
 //! Linux readers. OS failures stay typed: per-pid failures become `U`, global
 //! requested-source failures become `E` and a non-zero command exit.
 
-use crate::cli::{HostArgs, Scope, SnapshotArgs, SocketHoldersArgs};
+use crate::ask::{HostArgs, Scope, SnapshotArgs, SocketHoldersArgs};
 use crate::{
     blind_or_empty, decode_proc_hex, hex_bytes, sanitize_name, source_error, unix_socket_inodes,
     Attribution, Cpu, Disk, Facet, HostMemory, HostSnapshot, Load, Memory, Network, Port, Proc,
@@ -11,10 +11,12 @@ use crate::{
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::RawFd;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::thread;
+use std::time::{Duration, Instant};
 
 const TCP_LISTEN: &str = "0A";
 
@@ -28,9 +30,9 @@ pub fn snapshot(args: &SnapshotArgs) -> Snapshot {
 /// the helper's own passed listener. Port owners are then read from
 /// `/proc/<pid>/fdinfo`, which needs less privilege than the `fd` links the
 /// unprivileged reader walks: ptrace read access alone (so one capability,
-/// not two). Without that mount id the ports facet is reported blind rather
-/// than guessed.
-pub fn privileged_snapshot(socket_mnt: Option<u64>) -> Snapshot {
+/// not two). Without that mount id the ports facet is reported blind — with
+/// the mount read's own errno, not an invented one — rather than guessed.
+pub fn privileged_snapshot(socket_mnt: Result<u64, i32>) -> Snapshot {
     let args = SnapshotArgs {
         start_time: true,
         cwd: true,
@@ -38,8 +40,8 @@ pub fn privileged_snapshot(socket_mnt: Option<u64>) -> Snapshot {
         ..SnapshotArgs::default()
     };
     snapshot_with(&args, |pids| match socket_mnt {
-        Some(mnt) => Ok(fdinfo_socket_inodes_for_pids(pids, mnt)),
-        None => Err(("proc_self_fdinfo", libc::EINVAL)),
+        Ok(mnt) => Ok(fdinfo_socket_inodes_for_pids(pids, mnt)),
+        Err(err) => Err(("proc_self_fdinfo", err)),
     })
 }
 
@@ -724,8 +726,9 @@ pub fn socket_mount_id(fd: RawFd) -> Result<u64, i32> {
 /// this route needs `CAP_SYS_PTRACE` alone — no search permission on the
 /// target's `fd` directory, which is what made the `fd`-link route need a
 /// second capability. Kernel 5.14 added both the `ino:` line and the 0555
-/// directory; before that the format cannot answer and the pid reports
-/// `EINVAL` rather than a silently shorter set.
+/// directory. Before that another user's process reports `EACCES` (its
+/// `fdinfo` directory is owner-only), while a readable pid whose entry lacks
+/// `ino:` reports `EINVAL` — never a silently shorter set.
 ///
 /// An entry missing `ino` or `mnt_id` is `EINVAL` for the whole pid: the
 /// kernel's format is all-or-nothing, and skipping the entry would hand back a
@@ -762,6 +765,54 @@ fn fdinfo_field(body: &str, key: &str) -> Result<u64, i32> {
         .ok_or(libc::EINVAL)?
         .parse()
         .map_err(|_| libc::EINVAL)
+}
+
+/// Write the helper's document to one connection under ONE deadline for the
+/// whole answer.
+///
+/// `set_write_timeout` bounds each `write(2)`, so a caller that reads a trickle
+/// could otherwise hold the one-at-a-time loop for the length of the document.
+/// Every write instead gets the time left; no time left is a timeout before
+/// the syscall. The end marker is part of the document, so a complete marker
+/// also means every row was written inside the deadline.
+pub fn write_terminated_with_deadline(
+    snapshot: &mut Snapshot,
+    stream: &UnixStream,
+    deadline: Duration,
+) -> io::Result<()> {
+    let ends = Instant::now() + deadline;
+    let mut out = io::BufWriter::new(DeadlineStream { stream, ends });
+    snapshot.write_tsv_terminated(&mut out)?;
+    out.flush()
+}
+
+/// The per-write side of [`write_terminated_with_deadline`].
+struct DeadlineStream<'a> {
+    stream: &'a UnixStream,
+    ends: Instant,
+}
+
+impl Write for DeadlineStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let left = self
+            .ends
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(answer_timed_out)?;
+        self.stream.set_write_timeout(Some(left))?;
+        match (&*self.stream).write(buf) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Err(answer_timed_out()),
+            other => other,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn answer_timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "answer write deadline elapsed")
 }
 
 fn socket_inodes_for_pids(pids: &[u32]) -> Vec<(u32, Result<HashSet<u64>, i32>)> {
@@ -1030,4 +1081,30 @@ fn last_errno() -> i32 {
     io::Error::last_os_error()
         .raw_os_error()
         .unwrap_or(libc::EIO)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fdinfo_field;
+
+    #[test]
+    fn a_normal_fdinfo_entry_reads_both_fields() {
+        let entry = "pos:\t0\nflags:\t02000002\nmnt_id:\t25\nino:\t12345\n";
+        assert_eq!(fdinfo_field(entry, "mnt_id"), Ok(25));
+        assert_eq!(fdinfo_field(entry, "ino"), Ok(12345));
+    }
+
+    /// The pre-5.14 shape: the pid is readable, but the entry carries no
+    /// inode. Whole-pid `EINVAL`, never a skip that would look complete.
+    #[test]
+    fn an_entry_without_ino_is_einval() {
+        let entry = "pos:\t0\nflags:\t02000002\nmnt_id:\t25\n";
+        assert_eq!(fdinfo_field(entry, "ino"), Err(libc::EINVAL));
+    }
+
+    #[test]
+    fn a_non_numeric_field_is_einval() {
+        let entry = "mnt_id:\tnot-a-number\nino:\t1\n";
+        assert_eq!(fdinfo_field(entry, "mnt_id"), Err(libc::EINVAL));
+    }
 }

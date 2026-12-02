@@ -29,16 +29,21 @@ struct Announced {
     line: String,
 }
 
-fn spawn_listener<I, S>(args: I) -> Announced
+fn spawn_listener<I, S>(args: I, cwd: Option<&Path>) -> Announced
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
     let bin = env!("CARGO_BIN_EXE_osfacts-listener");
-    let mut child = StdCommand::new(bin)
+    let mut command = StdCommand::new(bin);
+    command
         .args(args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let mut child = command
         .spawn()
         .unwrap_or_else(|e| panic!("spawn osfacts-listener: {e}"));
     let pid = child.id();
@@ -96,15 +101,20 @@ pub struct Listener {
 
 impl Listener {
     pub fn spawn(bind: &str) -> Self {
-        Self::spawn_with_args(bind, &[])
+        Self::spawn_with_args(bind, &[], None)
+    }
+
+    /// Bind in `dir`, so the child's cwd is a directory the test knows.
+    pub fn spawn_in(dir: &Path, bind: &str) -> Self {
+        Self::spawn_with_args(bind, &[], Some(dir))
     }
 
     pub fn spawn_busy() -> Self {
-        Self::spawn_with_args("127.0.0.1", &["--spin"])
+        Self::spawn_with_args("127.0.0.1", &["--spin"], None)
     }
 
-    fn spawn_with_args(bind: &str, extra: &[&str]) -> Self {
-        let announced = spawn_listener([&[bind], extra].concat());
+    fn spawn_with_args(bind: &str, extra: &[&str], cwd: Option<&Path>) -> Self {
+        let announced = spawn_listener([&[bind], extra].concat(), cwd);
         // This fixture's announce line is the kernel-chosen port.
         let port: u16 =
             announced.line.trim().parse().unwrap_or_else(|_| {
@@ -140,7 +150,7 @@ impl UnixHolder {
     pub fn spawn(name: &str) -> Self {
         let dir = tempdir().expect("temp dir");
         let path = dir.path().join(name);
-        let announced = spawn_listener([OsStr::new("--unix"), path.as_os_str()]);
+        let announced = spawn_listener([OsStr::new("--unix"), path.as_os_str()], None);
         // This fixture's announce line is the bind confirmation.
         assert_eq!(
             announced.line.trim(),

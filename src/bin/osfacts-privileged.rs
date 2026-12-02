@@ -11,16 +11,17 @@
 //! privilege that can read memory:
 //!
 //! - No arguments, no environment beyond systemd's `LISTEN_PID`/`LISTEN_FDS`.
-//! - It never creates a socket. Without exactly one passed listener on fd 3 it
-//!   exits non-zero.
+//! - It never creates a socket and never reads from one. Without exactly one
+//!   passed listener on fd 3 it exits non-zero.
 //! - One connection at a time: accept, take one fixed host-wide reading, write
-//!   it, shut down. A caller cannot choose a target, influence the answer, or
-//!   ask a second question. Bytes a caller sends are discarded unread — not
-//!   parsed, not logged — because closing a socket with unread bytes queued
-//!   turns the answer into a reset on the caller's side.
+//!   it, shut down. A caller cannot choose a target, send input, or ask a
+//!   second question.
 //! - The answer is a V2 snapshot document followed by an end marker (a socket
 //!   carries no exit status, so a cut-off write must not look like a short
 //!   one). Only `V`, `S`, `CWD`, `L`, `U` and `E` rows can appear.
+//! - A caller that writes before reading still gets the whole answer, then
+//!   `ECONNRESET` instead of EOF: that is the kernel reporting bytes nobody
+//!   read. Completeness is the end marker, never a polite close.
 //!
 //! The privilege itself is granted by the systemd unit shipped beside this
 //! binary: its own throwaway user, `CAP_SYS_PTRACE` and nothing else, and a
@@ -28,19 +29,16 @@
 
 use std::process::ExitCode;
 #[cfg(target_os = "linux")]
-use std::{
-    io::{self, Read, Write},
-    net::Shutdown,
-    time::Duration,
-};
+use std::{io, net::Shutdown, time::Duration};
 
 /// systemd's first passed descriptor. Fixed by the socket-activation protocol,
 /// and the only descriptor this program will ever treat as its listener.
 #[cfg(target_os = "linux")]
 const LISTEN_FD: i32 = 3;
 
-/// A caller that does not read must not wedge the next one. Long enough for a
-/// host-wide answer over a slow reader, short enough that the queue moves.
+/// ONE deadline for the whole answer. A caller that does not read must not
+/// wedge the next one; a caller that reads a trickle must not hold the loop
+/// for the length of the document either.
 #[cfg(target_os = "linux")]
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -75,8 +73,9 @@ fn linux_main() -> ExitCode {
     // Learned once: the socket mount is a property of the kernel, and the
     // program's own passed listener is the descriptor every deployment is
     // guaranteed to have. Failure is not fatal — cwd is still answerable — but
-    // every answer then names the ports facet blind rather than guessing.
-    let socket_mnt = osfacts::linux::socket_mount_id(LISTEN_FD).ok();
+    // every answer then names the ports facet blind, with this read's own
+    // errno rather than a guessed one.
+    let socket_mnt = osfacts::linux::socket_mount_id(LISTEN_FD);
     serve(listener, socket_mnt)
 }
 
@@ -96,24 +95,41 @@ fn passed_listener() -> Result<std::os::unix::net::UnixListener, String> {
     let fds = std::env::var("LISTEN_FDS")
         .ok()
         .and_then(|value| value.parse::<u32>().ok());
-    if pid != Some(std::process::id()) || fds != Some(1) {
-        return Err(
-            "expected systemd socket activation (LISTEN_PID must be this process, LISTEN_FDS must be 1)"
-                .into(),
-        );
-    }
     let target = std::fs::read_link(format!("/proc/self/fd/{LISTEN_FD}"))
         .map_err(|err| format!("cannot inspect fd {LISTEN_FD}: {err}"))?;
-    if !target.to_string_lossy().starts_with("socket:[") {
-        return Err(format!("fd {LISTEN_FD} is not a socket"));
-    }
+    activation_error(pid, fds, &target.to_string_lossy(), std::process::id())?;
     // SAFETY: the checks above establish that fd 3 is an open socket this
     // process inherited, and ownership moves into `UnixListener` exactly once.
     Ok(unsafe { std::os::unix::net::UnixListener::from_raw_fd(LISTEN_FD) })
 }
 
+/// The decision `passed_listener` makes, apart from the fds it reads.
+///
+/// `LISTEN_PID` is the guard against inheriting an unrelated fd 3 from an
+/// ancestor: systemd sets it to the pid of the service it starts, and a
+/// mismatch means this is not that service. The socket check keeps a
+/// misconfigured unit from turning a pipe or a file into an accept loop.
 #[cfg(target_os = "linux")]
-fn serve(listener: std::os::unix::net::UnixListener, socket_mnt: Option<u64>) -> ExitCode {
+fn activation_error(
+    pid: Option<u32>,
+    fds: Option<u32>,
+    target: &str,
+    own_pid: u32,
+) -> Result<(), String> {
+    if pid != Some(own_pid) || fds != Some(1) {
+        return Err(
+            "expected systemd socket activation (LISTEN_PID must be this process, LISTEN_FDS must be 1)"
+                .into(),
+        );
+    }
+    if !target.starts_with("socket:[") {
+        return Err(format!("fd {LISTEN_FD} is not a socket"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn serve(listener: std::os::unix::net::UnixListener, socket_mnt: Result<u64, i32>) -> ExitCode {
     loop {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -132,39 +148,33 @@ fn serve(listener: std::os::unix::net::UnixListener, socket_mnt: Option<u64>) ->
 }
 
 #[cfg(target_os = "linux")]
-fn answer(stream: std::os::unix::net::UnixStream, socket_mnt: Option<u64>) -> io::Result<()> {
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let snapshot = osfacts::linux::privileged_snapshot(socket_mnt);
-    discard_pending(&stream);
-    {
-        let mut out = io::BufWriter::new(&stream);
-        snapshot.write_tsv_terminated(&mut out)?;
-        out.flush()?;
-    }
-    discard_pending(&stream);
+fn answer(stream: std::os::unix::net::UnixStream, socket_mnt: Result<u64, i32>) -> io::Result<()> {
+    let mut snapshot = osfacts::linux::privileged_snapshot(socket_mnt);
+    osfacts::linux::write_terminated_with_deadline(&mut snapshot, &stream, WRITE_TIMEOUT)?;
     stream.shutdown(Shutdown::Write)
 }
 
-/// Throw away whatever a caller sent, without interpreting a byte of it.
-///
-/// The program has no use for input, and closes the connection as soon as the
-/// answer is written. Linux turns "close with unread bytes queued" into a
-/// reset that can discard the answer before the caller reads it, so the queue
-/// has to be empty. Bounded and non-blocking: a caller that floods must not
-/// hold the one-at-a-time loop, and a closed write half (`Ok(0)`) ends it.
-#[cfg(target_os = "linux")]
-fn discard_pending(stream: &std::os::unix::net::UnixStream) {
-    const CHUNKS: usize = 16;
-    let mut sink = [0u8; 4096];
-    if stream.set_nonblocking(true).is_err() {
-        return;
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::activation_error;
+
+    #[test]
+    fn another_process_listen_pid_is_refused() {
+        assert!(activation_error(Some(2), Some(1), "socket:[1]", 1).is_err());
     }
-    for _ in 0..CHUNKS {
-        match (&*stream).read(&mut sink) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
+
+    #[test]
+    fn more_than_one_passed_descriptor_is_refused() {
+        assert!(activation_error(Some(1), Some(2), "socket:[1]", 1).is_err());
     }
-    let _ = stream.set_nonblocking(false);
+
+    #[test]
+    fn a_non_socket_descriptor_is_refused() {
+        assert!(activation_error(Some(1), Some(1), "/dev/null", 1).is_err());
+    }
+
+    #[test]
+    fn one_passed_socket_is_accepted() {
+        assert!(activation_error(Some(1), Some(1), "socket:[9]", 1).is_ok());
+    }
 }

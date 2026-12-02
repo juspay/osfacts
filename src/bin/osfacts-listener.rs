@@ -125,7 +125,7 @@ fn serve(args: &mut impl Iterator<Item = String>) -> ! {
 }
 
 /// Park (or burn CPU for the cumulative CPU-time fixture). The parent kills
-/// us; we must not exit on its own.
+/// us; we must not exit on own.
 fn park(spin: bool) -> ! {
     loop {
         if spin {

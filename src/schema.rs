@@ -284,8 +284,9 @@ pub trait Document {
     fn has_facts(&self) -> bool;
     /// The sources that went blind — what the exit code is decided against.
     fn errors(&self) -> &[SourceError];
-    /// Total, platform-independent row order. Called once by `main`, after the
-    /// platform sensor returns and before anything is written.
+    /// Total, platform-independent row order. Called once by the writer that
+    /// emits the document — `write_tsv_normalized` / `write_json_normalized`
+    /// — so a binary cannot emit an unordered document by forgetting it.
     ///
     /// Row order is a property of the DOCUMENT, so it belongs on this trait
     /// rather than as an inherent method two of the three types happened to
@@ -293,6 +294,19 @@ pub trait Document {
     /// which existed only to explain that it did nothing. The default is the
     /// do-nothing one, for a document with no per-pid row vectors to order.
     fn normalize(&mut self) {}
+
+    /// Normalize, then write. The ONE emit path for every binary, so a new
+    /// document cannot skip the order the schema promises.
+    fn write_tsv_normalized(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        self.normalize();
+        self.write_tsv(out)
+    }
+
+    /// Normalize, then write JSON. Same rule as the TSV twin.
+    fn write_json_normalized(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        self.normalize();
+        self.write_json(out)
+    }
 }
 
 impl Snapshot {
@@ -314,13 +328,13 @@ impl Snapshot {
         push_unreadable_row(&mut self.unreadable, pid, facet, err);
     }
 
-    /// Write the TSV document and its end marker.
+    /// Normalize, write the TSV document, then its end marker.
     ///
     /// Used only where the transport has no exit status (see [`END_MARKER`]).
-    /// The marker follows a flushed document, so a reader that got the marker
-    /// got every row before it.
-    pub fn write_tsv_terminated(&self, out: &mut dyn Write) -> io::Result<()> {
-        self.write_tsv(out)?;
+    /// The marker follows the whole document and precedes the final flush, so
+    /// a reader that got the marker got every row before it.
+    pub fn write_tsv_terminated(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        self.write_tsv_normalized(out)?;
         writeln!(out, "{END_MARKER}")?;
         out.flush()
     }
