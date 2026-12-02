@@ -188,6 +188,79 @@ produces every time.
 
 ---
 
+## The opt-in privileged helper
+
+Two facts are withheld from an ordinary user about other users' processes:
+their working directory, and which process holds each listening TCP port.
+`osfacts` keeps reporting what it can read. On a Linux host where an admin
+opts in, the small `osfacts-privileged` helper answers those two.
+
+It gives one fixed answer to one fixed ask — every process's start time,
+working directory and listening-port claims — as the ordinary V2 document plus
+a final `Z` line (a socket has no exit status, so a cut-off write must not pass
+for a short answer). No arguments, no settings, no input: a caller cannot name
+a target, ask a second question, or make it run anything. It accepts work only
+from the socket systemd passes on fd 3 and never reads from a connection.
+
+### One capability, not two
+
+`CAP_SYS_PTRACE` is the whole grant.
+
+- cwd is `readlink /proc/<pid>/cwd`: ptrace read access.
+- port owners are read from `/proc/<pid>/fdinfo`: that directory is
+  world-searchable and each entry is ptrace-read gated, so the same capability
+  sees the socket inode. The faster-looking `/proc/<pid>/fd` route also needs
+  search on the target's `fd` directory (`CAP_DAC_READ_SEARCH`, "read any
+  file") — a second, far wider privilege. Measured in Rust, release, on a
+  process holding 804 descriptors: **4.8 µs** per descriptor through `fd`
+  links, **11.1 µs** through `fdinfo`, about **2.3×** more. A helper that
+  already needs ptrace read pays that instead of asking for the file-search
+  capability.
+
+### Kernel floor: 5.14
+
+The `ino:` line in `fdinfo` and the world-searchable `fdinfo` directory
+arrived in 5.14. Older kernels make port owners unreadable; per-pid reads
+report `U … ports EINVAL` rather than a shorter, plausible set.
+
+### What a group member learns
+
+Every process's working directory and which pid holds each listening TCP
+port — no files, memory or environment, and no choice of target. Enabling the
+helper also widens what any consumer that can reach it shows: drishti's
+dashboard has no login, so anyone who can reach the dashboard sees these facts
+for that host.
+
+### Enabling it (NixOS)
+
+The package ships the unit files; the flake exports the module. Off by default
+— no unit, no socket, no group, and the group it would create is empty:
+
+```nix
+services.osfacts-privileged = {
+  enable = true;
+  # package = osfacts;                  # defaults to this flake's package
+  # group = "osfacts-privileged";
+};
+users.users.you.extraGroups = [ "osfacts-privileged" ];
+```
+
+The service runs as a throwaway user, with exactly `CAP_SYS_PTRACE`, no new
+privileges, and a call filter that starts from `@system-service` and removes
+`ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd`, `kcmp`,
+`@privileged` and `@resources`. Four directives stay unset, each for its own
+reason: `PrivateUsers` (the capability would not reach host processes),
+`PrivateNetwork` (`/proc/net/tcp` is per network namespace and would be
+empty), `ProcSubset=pid` (hides `/proc/net`), and any `ProtectProc` (would hide
+the processes the helper exists to read).
+
+The socket is `/run/osfacts-privileged/snapshot.sock`, mode `0660`, owned by
+the access group. The TypeScript client's verb is
+`privilegedSnapshot(path)`; it returns an ordinary `SnapshotReading` and
+requires the end marker.
+
+---
+
 ## Known limitations (OS policy, not bugs)
 
 Same binary. Same questions. Kernel draws different lines.
@@ -195,7 +268,7 @@ Same binary. Same questions. Kernel draws different lines.
 | | Linux | Darwin |
 | --- | --- | --- |
 | always visible | name, real uid, RSS, CPU time, start (`/proc`) | pid/ppid/uid/state/nice/start/cmd (`kern.proc`); path via `proc_pidpath` |
-| needs same-uid or root | cwd, fd targets (port + socket-holder attribution) | full view: RSS, CPU, cwd, argv, fd attribution |
+| needs same-uid or root | cwd, fd targets (port + socket-holder attribution); the opt-in helper below recovers cwd and port owners for one group | full view: RSS, CPU, cwd, argv, fd attribution |
 | bound unix sockets | `/proc/net/unix`, world-readable → absence is proof | no table at all → `BLIND_OR_EMPTY`, never a claim of absence |
 | listeners if owner hidden | TCP table world-readable → unclaimed `L` | same-uid fd walk still claims; macOS 27+ gates host-wide PCB list without Apple platform signing |
 
