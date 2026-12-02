@@ -8,14 +8,11 @@
 //! - `linux` / `darwin` — OS volatility, each fills a `Snapshot`
 //! - `osfacts::decode` — pure darwin address-slot decision
 
-mod cli;
-
-#[cfg(target_os = "linux")]
-mod linux;
-
 #[cfg(target_os = "macos")]
 mod darwin;
 
+#[cfg(target_os = "macos")]
+use darwin as platform;
 /// The one place the host platform is named.
 ///
 /// Each verb below is then ONE line with no `#[cfg]` of its own — the same
@@ -24,9 +21,7 @@ mod darwin;
 /// for. A fourth verb inherits the dispatch for free, and — through [`take`]
 /// and `Document::normalize` — the row-ordering step with it.
 #[cfg(target_os = "linux")]
-use linux as platform;
-#[cfg(target_os = "macos")]
-use darwin as platform;
+use osfacts::linux as platform;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use unsupported as platform;
 
@@ -58,8 +53,9 @@ mod unsupported {
     }
 }
 
-use cli::Command;
-use osfacts::{Document, Snapshot};
+use osfacts::cli::{self, Command};
+use osfacts::Document;
+use osfacts::Snapshot;
 use std::io::{self, Write};
 use std::process::ExitCode;
 

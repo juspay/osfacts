@@ -5,6 +5,16 @@ use std::io::{self, Write};
 
 pub const SCHEMA_VERSION: u32 = 2;
 
+/// The last line of a document carried over a channel that has no exit status
+/// — the helper's unix socket.
+///
+/// A process can say "this is all of it" with its exit code. A socket cannot:
+/// the reader only sees bytes stop arriving. So a cut-off write and a short
+/// answer would be the same document. The marker is what separates them, and
+/// it is written only by the socket verb; `osfacts`'s stdout document is
+/// unchanged.
+pub const END_MARKER: &str = "Z";
+
 /// The V2 facet vocabulary — the one noun `U` and `E` rows are spelled in.
 ///
 /// This enum is the *only* place a facet name exists on the producer side: a
@@ -304,6 +314,16 @@ impl Snapshot {
         push_unreadable_row(&mut self.unreadable, pid, facet, err);
     }
 
+    /// Write the TSV document and its end marker.
+    ///
+    /// Used only where the transport has no exit status (see [`END_MARKER`]).
+    /// The marker follows a flushed document, so a reader that got the marker
+    /// got every row before it.
+    pub fn write_tsv_terminated(&self, out: &mut dyn Write) -> io::Result<()> {
+        self.write_tsv(out)?;
+        writeln!(out, "{END_MARKER}")?;
+        out.flush()
+    }
 }
 
 impl Document for Snapshot {
@@ -550,7 +570,6 @@ impl SocketHolders {
     pub fn push_unreadable(&mut self, pid: u32, facet: Facet, err: i32) {
         push_unreadable_row(&mut self.unreadable, pid, facet, err);
     }
-
 }
 
 impl Document for SocketHolders {

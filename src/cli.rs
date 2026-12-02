@@ -1,7 +1,7 @@
 //! Flag surface. No OS reads.
 
+use crate::Facet;
 use lexopt::prelude::*;
-use osfacts::Facet;
 use std::ffi::OsString;
 
 #[derive(Debug)]
