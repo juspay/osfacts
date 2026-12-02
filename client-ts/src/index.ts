@@ -85,6 +85,7 @@ export {
   snapshotHost,
   snapshotPids,
   snapshotPidsSync,
+  privilegedSnapshot,
   bakedOsFactsBin,
   processIdentity,
   processIdentityAsync,
