@@ -31,6 +31,11 @@
  * verb: machine telemetry, no pids at all. They return different types
  * (`SnapshotReading` vs `SocketHoldersReading` vs `HostReading`), so reaching
  * for the wrong one is a type error rather than an empty array.
+ *
+ * `privilegedSnapshot(socketPath)` is the SOCKET twin, not a spawn: it
+ * connects to the opt-in helper's unix socket, requires the end-marker line,
+ * and then runs the same version gate and snapshot parser as the spawned
+ * `snapshot*` verbs. Its reading is an ordinary `SnapshotReading`.
  */
 
 export {

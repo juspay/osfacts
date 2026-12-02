@@ -728,10 +728,19 @@ describe("privilegedSnapshot", () => {
     });
   });
 
-  it("still applies the version gate before the marker is stripped", async () => {
-    await served("V\t3\nZ\n", async (path) => {
+  it("still applies the version gate before the marker is checked", async () => {
+    await served("V\t3\n", async (path) => {
       await expect(run(privilegedSnapshot(path))).rejects.toBeInstanceOf(
         OsfactsVersionError,
+      );
+    });
+  });
+
+  /** A row whose last field happens to be `Z` is not an end marker. */
+  it("requires the marker as its own line", async () => {
+    await served("V\t2\nP\t42\t1\tZ\n", async (path) => {
+      await expect(run(privilegedSnapshot(path))).rejects.toBeInstanceOf(
+        OsfactsParseError,
       );
     });
   });

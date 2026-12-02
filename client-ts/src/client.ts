@@ -1019,9 +1019,9 @@ export function snapshotPids(
 }
 
 /** Sync twin of {@link snapshotPids} — for gate acquisition and other sites
- *  that must not introduce async into a sync claim path. It THROWS an
- *  {@link OsfactsClientError} rather than returning one, and that is the whole
- *  island's contract (the module header says why it is not an Effect). */
+ * that must not introduce async into a sync claim path. It THROWS an
+ * {@link OsfactsClientError} rather than returning one, and that is the whole
+ * island's contract (the module header says why it is not an Effect). */
 export function snapshotPidsSync(
   bin: string,
   pids: readonly number[],
@@ -1135,10 +1135,13 @@ export function privilegedSnapshot(
 ): Effect.Effect<SnapshotReading, OsfactsClientError> {
   return Effect.flatMap(readPrivilegedDocument(socketPath), (body) =>
     attempt(() => {
+      // Version first: a helper from another revision is the expected failure
+      // in the field, and its document may not end the way this one does.
+      bodyRows(body);
       const marker = `${PRIVILEGED_END_MARKER}\n`;
-      if (!body.endsWith(marker))
+      if (!body.endsWith(`\n${marker}`))
         throw new OsfactsParseError({
-          message: `osfacts-privileged document did not end with its end marker (last bytes: ${JSON.stringify(body.slice(-40))})`,
+          message: `osfacts-privileged document did not end with its end marker line (last bytes: ${JSON.stringify(body.slice(-40))})`,
         });
       return parseSnapshotOutput(body.slice(0, -marker.length));
     }),
