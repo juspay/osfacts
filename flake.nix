@@ -9,7 +9,7 @@
 # is closed here: the pin came along with the directory (same revision), and
 # the import is no longer relative to a repository above.
 {
-  outputs = { ... }:
+  outputs = { self }:
     let
       platform = import ./nix/each-system.nix;
     in
@@ -19,6 +19,23 @@
           osfacts = import ./default.nix { inherit pkgs; };
         in
         { inherit osfacts; default = osfacts; });
+
+      # The opt-in grant, importable by any flake. `defaultPackage` is this
+      # flake's own package, so module, binary and unit files travel together;
+      # a consumer that pins osfacts differently overrides `package`.
+      nixosModules.default = { pkgs, ... }: import ./nix/module.nix {
+        defaultPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.osfacts;
+      };
+
+      # The one lane that runs with root: the systemd grant and the kernel's
+      # cross-user reads. Linux only — the helper does not exist elsewhere.
+      checks = platform.withPkgs (pkgs:
+        pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          osfacts-privileged = import ./nix/vm-test.nix {
+            inherit pkgs;
+            osfacts = self.packages.${pkgs.stdenv.hostPlatform.system}.osfacts;
+          };
+        });
 
       # The toolchains the two non-sandboxed lanes need, from the same pin the
       # package builds against. `nix develop` evaluates purely — npins fetches
