@@ -88,9 +88,9 @@ fn emit(doc: &mut dyn Document, json: bool) -> ExitCode {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let written = if json {
-        doc.write_json_normalized(&mut out)
+        doc.write_json(&mut out)
     } else {
-        doc.write_tsv_normalized(&mut out)
+        doc.write_tsv(&mut out)
     }
     .and_then(|()| out.flush());
     if let Err(e) = written {

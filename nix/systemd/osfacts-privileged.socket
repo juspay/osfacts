@@ -4,6 +4,8 @@ Description=osfacts-privileged listening socket
 [Socket]
 ListenStream=/run/osfacts-privileged/snapshot.sock
 SocketMode=0660
+# The NixOS module overrides this from services.osfacts-privileged.group;
+# keep this default in step with that option's default.
 SocketGroup=osfacts-privileged
 RemoveOnStop=yes
 

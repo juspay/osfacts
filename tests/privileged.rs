@@ -19,6 +19,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::{tempdir, TempDir};
 
+/// How long a test waits for one answer. Generous: the helper takes a
+/// host-wide snapshot between the accept and the write.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The helper, served through the test's stand-in for systemd
 /// (`osfacts-listener --serve`), which owns the socket path and the child.
 struct Helper {
@@ -60,7 +64,7 @@ fn start_helper() -> Helper {
 fn ask(path: &Path) -> String {
     let mut stream = UnixStream::connect(path).expect("connect to the helper");
     stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
+        .set_read_timeout(Some(ANSWER_TIMEOUT))
         .expect("read timeout");
     let mut body = String::new();
     stream.read_to_string(&mut body).expect("read the answer");
@@ -181,7 +185,7 @@ fn client_bytes_change_nothing_in_the_answer() {
         attempts += 1;
         let mut stream = UnixStream::connect(&helper.path).expect("connect");
         stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
+            .set_read_timeout(Some(ANSWER_TIMEOUT))
             .expect("read timeout");
         // The helper never reads, so a write that loses the race to its close
         // is reported as `EPIPE`. That attempt proves nothing about caller

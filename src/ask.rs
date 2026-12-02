@@ -39,7 +39,7 @@ impl SnapshotArgs {
     /// The facets this ask names — the answer to "what does a blind source
     /// cost me".
     ///
-    /// It lives beside the flags because the flag→facet relation IS the ask,
+    /// It lives on the ask type because the flag→facet relation IS the ask,
     /// and a reader that spells it out for itself is writing that relation a
     /// second time with nothing keeping the copies in step. Both platform
     /// readers had one, and they had already drifted: darwin's named four of

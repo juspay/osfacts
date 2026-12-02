@@ -403,8 +403,8 @@ nix shell --impure --expr 'let pkgs = import ./nix/nixpkgs.nix {}; in [ pkgs.nod
   an exit 0 (`EPERM`) is accepted only as the shape a filter configured to
   return an error instead of killing would produce. Finally, the same probe
   under the same unit minus its `SystemCallFilter` lines must reach each call:
-  succeed, or `EFAULT` for the two memory calls. A probe that cannot fail
-  proves nothing.
+  succeed, or fail with `EFAULT` (exit 5) for the two memory calls. A probe
+  that cannot fail proves nothing.
 - Stops the socket and checks the path is gone (`RemoveOnStop`).
 - Imports the module with `enable = false` on a second node: no socket, no
   unit, no group.

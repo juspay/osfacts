@@ -12,13 +12,21 @@
 let
   python = "${pkgs.python3}/bin/python3";
 
+  # One value per test fact: the module option, the member's group and the
+  # assertions all read the same binding.
+  accessGroup = "osfacts-test";
+  workerHome = "/home/worker";
+  workerWork = "${workerHome}/work";
+  listenerPort = 45678;
+  manualSocket = "/tmp/manual.sock";
+
   listenerScript = pkgs.writeText "worker-listener.py" ''
     import socket
     import time
 
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("127.0.0.1", 45678))
+    s.bind(("127.0.0.1", ${toString listenerPort}))
     s.listen()
     time.sleep(3600)
   '';
@@ -81,31 +89,31 @@ pkgs.testers.runNixOSTest {
       enable = true;
       # A non-default name proves the socket's SocketGroup really comes from
       # the module's drop-in, not the group hard-coded in the shipped unit.
-      group = "osfacts-test";
+      group = accessGroup;
     };
 
     users.users.worker = {
       isNormalUser = true;
-      home = "/home/worker";
+      home = workerHome;
     };
     users.users.member = {
       isNormalUser = true;
-      extraGroups = [ "osfacts-test" ];
+      extraGroups = [ accessGroup ];
     };
     users.users.outsider = {
       isNormalUser = true;
     };
 
     systemd.tmpfiles.rules = [
-      "d /home/worker 0700 worker users -"
-      "d /home/worker/work 0700 worker users -"
+      "d ${workerHome} 0700 worker users -"
+      "d ${workerWork} 0700 worker users -"
     ];
 
     systemd.services.worker-listener = {
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
         User = "worker";
-        WorkingDirectory = "/home/worker/work";
+        WorkingDirectory = workerWork;
         ExecStart = "${python} ${listenerScript}";
       };
     };
@@ -202,15 +210,15 @@ pkgs.testers.runNixOSTest {
     lines = answer.splitlines()
     assert lines[0] == "V\t2", lines[0]
     assert lines[-1] == "Z", lines[-1]
-    assert f'CWD\t{worker_pid}\t"/home/worker/work"' in lines, answer
+    assert f'CWD\t{worker_pid}\t"${workerWork}"' in lines, answer
     claimed = [l for l in lines if l.startswith(f"L\tclaimed\t{worker_pid}\t")]
-    assert any(l.split("\t")[4] == "45678" for l in claimed), claimed
+    assert any(l.split("\t")[4] == "${toString listenerPort}" for l in claimed), claimed
 
     # The socket itself carries the card: mode 0660, group from the module.
     mode = machine.succeed("stat -c %a ${socket}").strip()
     assert mode == "660", mode
     socket_group = machine.succeed("stat -c %G ${socket}").strip()
-    assert socket_group == "osfacts-test", socket_group
+    assert socket_group == "${accessGroup}", socket_group
 
     # The serving process: a throwaway non-root user, exactly the one
     # capability, no new privileges, seccomp filtering on.
@@ -238,11 +246,11 @@ pkgs.testers.runNixOSTest {
     # The same binary by hand as a group member, with no service granting
     # anything: the foreign process stays unreadable.
     machine.succeed(
-        "setsid runuser -u member -- ${python} ${serveScript} ${osfacts}/bin/osfacts-privileged /tmp/manual.sock "
+        "setsid runuser -u member -- ${python} ${serveScript} ${osfacts}/bin/osfacts-privileged ${manualSocket} "
         "> /tmp/manual.log 2>&1 < /dev/null &"
     )
-    machine.wait_until_succeeds("test -S /tmp/manual.sock")
-    manual = machine.succeed("runuser -u member -- ${ask} /tmp/manual.sock")
+    machine.wait_until_succeeds("test -S ${manualSocket}")
+    manual = machine.succeed("runuser -u member -- ${ask} ${manualSocket}")
     manual_lines = manual.splitlines()
     assert manual_lines[-1] == "Z", manual
     assert not any(
@@ -257,7 +265,8 @@ pkgs.testers.runNixOSTest {
     # forbidden call must run to completion under the shipped filter first, so
     # a SIGSYS below is the tested call and not start-up. Then every named call
     # must be stopped, and under the same unit minus its filter lines it must
-    # reach the call: succeed, or EFAULT for the two memory calls.
+    # reach the call: succeed (exit 1), or EFAULT (exit 5) for the two memory
+    # calls.
     machine.succeed("systemctl stop osfacts-privileged.service")
     assert probe_exit("none", True) == 4
     modes = [
@@ -274,7 +283,7 @@ pkgs.testers.runNixOSTest {
         assert outcome in ("sigsys", "eperm"), (mode, outcome)
     for mode in modes:
         got = probe_exit(mode, False)
-        want = 3 if mode in ("vm_read", "vm_write") else 1
+        want = 5 if mode in ("vm_read", "vm_write") else 1
         assert got == want, (mode, want, got)
 
     # Removing the socket on stop is what makes "absent" (ENOENT) different
@@ -286,6 +295,6 @@ pkgs.testers.runNixOSTest {
     off.succeed("test ! -e /run/osfacts-privileged/snapshot.sock")
     off.fail("systemctl status osfacts-privileged.socket")
     off.fail("grep -q '^osfacts-privileged:' /etc/group")
-    off.fail("grep -q '^osfacts-test:' /etc/group")
+    off.fail("grep -q '^${accessGroup}:' /etc/group")
   '';
 }

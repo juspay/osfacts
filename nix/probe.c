@@ -9,8 +9,9 @@
  *   0 = the call returned EPERM (filtered; the return-error shape)
  *   1 = the call was reached and succeeded
  *   2 = bad usage
- *   3 = the call was reached and failed for another reason (EFAULT, etc.)
+ *   3 = the call was reached and failed for another reason
  *   4 = baseline: no call was made, the process ran to completion
+ *   5 = the call was reached and failed with EFAULT
  *
  * errno is read immediately after the tested call, before any cleanup call
  * can overwrite it.
@@ -35,6 +36,9 @@ static int verdict(const char *mode, long rc, int err) {
     printf("%s rc=%ld errno=%d\n", mode, rc, err);
     if (err == EPERM) {
         return 0;
+    }
+    if (err == EFAULT) {
+        return 5;
     }
     if (rc >= 0) {
         return 1;

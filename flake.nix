@@ -12,6 +12,9 @@
   outputs = { self }:
     let
       platform = import ./nix/each-system.nix;
+      # One selector for "this flake's osfacts on that system": the module
+      # default and the VM check must not name the package twice.
+      osfactsFor = pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.osfacts;
     in
     {
       packages = platform.withPkgs (pkgs:
@@ -28,7 +31,7 @@
       nixosModules.default = { pkgs, ... }: {
         imports = [
           (import ./nix/module.nix {
-            defaultPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.osfacts;
+            defaultPackage = osfactsFor pkgs;
           })
         ];
       };
@@ -42,7 +45,7 @@
           osfacts-privileged = import ./nix/vm-test.nix {
             inherit pkgs;
             module = self.nixosModules.default;
-            osfacts = self.packages.${pkgs.stdenv.hostPlatform.system}.osfacts;
+            osfacts = osfactsFor pkgs;
           };
         });
 
